@@ -141,3 +141,20 @@ def test_refuses_to_start_with_api_key(env, monkeypatch):
     with pytest.raises(RuntimeError, match="ANTHROPIC_API_KEY"):
         with TestClient(app.main.app):
             pass
+
+
+def test_rejected_requests_are_logged(client, caplog):
+    import logging
+    caplog.set_level(logging.INFO)
+    run(client, headers={"X-Runner-Key": "crk_wrongkey"})
+    client.post("/v1/run", json={"profile": "summarize", "text": "wrong field"}, headers=A)
+    run(client, headers=B)
+    recs = [(r.getMessage(), getattr(r, "fields", {})) for r in caplog.records]
+    auth = [f for m, f in recs if m == "auth failed"]
+    assert auth and auth[0]["reason"] == "X-Runner-Key not recognised" and auth[0]["key_prefix"] == "crk_wr"
+    bad = [f for m, f in recs if m == "request rejected: invalid body"]
+    assert bad and any(e["loc"] == ("body", "prompt") for e in bad[0]["errors"])
+    assert any(m == "request rejected" and f["status"] == 403 for m, f in recs)
+    statuses = [f["status"] for m, f in recs if m == "request"]
+    assert statuses == [401, 422, 403]
+    assert "crk_wrongkey" not in caplog.text

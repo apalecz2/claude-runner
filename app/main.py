@@ -5,12 +5,16 @@ import asyncio
 import hashlib
 import logging
 import os
+import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.exception_handlers import http_exception_handler, request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .auth import Client, authenticate, load_clients
 from .config import settings
@@ -67,10 +71,51 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="claude-runner", version="0.1.0", lifespan=lifespan)
 
 
+@app.middleware("http")
+async def access_log(request: Request, call_next):
+    """One line per request (uvicorn's access log is off). Successful health checks are skipped as noise."""
+    start = time.monotonic()
+    response = await call_next(request)
+    if not (request.url.path == "/healthz" and response.status_code == 200):
+        level = logging.INFO if response.status_code < 400 else logging.WARNING
+        log.log(level, "request", extra={"fields": {
+            "method": request.method, "path": request.url.path, "status": response.status_code,
+            "duration_ms": round((time.monotonic() - start) * 1000),
+            "remote": request.client.host if request.client else None,
+            "client": getattr(request.state, "client_name", None),
+            "user_agent": request.headers.get("user-agent")}})
+    return response
+
+
+@app.exception_handler(StarletteHTTPException)
+async def log_http_error(request: Request, exc: StarletteHTTPException):
+    if exc.status_code >= 400 and request.url.path != "/healthz":
+        log.warning("request rejected", extra={"fields": {
+            "path": request.url.path, "status": exc.status_code, "detail": exc.detail,
+            "client": getattr(request.state, "client_name", None)}})
+    return await http_exception_handler(request, exc)
+
+
+@app.exception_handler(RequestValidationError)
+async def log_validation_error(request: Request, exc: RequestValidationError):
+    # Field names/locations only; never log request bodies (they may hold whole transcripts).
+    errors = [{"loc": e.get("loc"), "msg": e.get("msg")} for e in exc.errors()]
+    log.warning("request rejected: invalid body", extra={"fields": {
+        "path": request.url.path, "status": 422, "errors": errors,
+        "content_type": request.headers.get("content-type")}})
+    return await request_validation_exception_handler(request, exc)
+
+
 def require_client(request: Request, x_runner_key: str | None = Header(default=None)) -> Client:
     client = authenticate(request.app.state.clients.get(), x_runner_key)
     if client is None:
-        raise HTTPException(status_code=401, detail="missing or invalid X-Runner-Key")
+        reason = "missing X-Runner-Key header" if not x_runner_key else "X-Runner-Key not recognised"
+        log.warning("auth failed", extra={"fields": {
+            "reason": reason, "path": request.url.path,
+            "key_prefix": x_runner_key[:6] if x_runner_key else None,  # never log the whole key
+            "remote": request.client.host if request.client else None}})
+        raise HTTPException(status_code=401, detail=f"missing or invalid X-Runner-Key ({reason})")
+    request.state.client_name = client.name
     return client
 
 
