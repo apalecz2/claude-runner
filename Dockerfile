@@ -24,8 +24,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
  && chown runner:runner /data /home/runner
 
 WORKDIR /srv
+# Install only the dependencies first (cached layer); the app runs from /srv and isn't pip-installed.
 COPY pyproject.toml ./
-RUN pip install --no-cache-dir .
+RUN python -c "import tomllib; print('\n'.join(tomllib.load(open('pyproject.toml','rb'))['project']['dependencies']))" > /tmp/requirements.txt \
+ && pip install --no-cache-dir -r /tmp/requirements.txt \
+ && rm /tmp/requirements.txt
 COPY app ./app
 COPY config/profiles.yaml /config/profiles.yaml
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
