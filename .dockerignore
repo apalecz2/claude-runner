@@ -1,0 +1,9 @@
+secrets/
+data/
+.venv/
+.git/
+tests/
+clients/
+**/__pycache__
+config/clients.yaml
+*.egg-info/

@@ -1,0 +1,50 @@
+# claude-runner: shared Claude service for other containers on the "services" network.
+# One-time setup:  docker network create services
+services:
+  claude-runner:
+    build:
+      context: .
+      args:
+        CLAUDE_CODE_VERSION: "2.1.337"
+    image: claude-runner:local
+    restart: unless-stopped
+    # No "ports:". Only containers on the "services" network can reach http://claude-runner:8000
+    networks:
+      services:
+        aliases: [claude-runner]
+    secrets:
+      - claude_oauth_token
+    environment:
+      MAX_CONCURRENCY: "2"
+      QUEUE_TIMEOUT_S: "120"
+      STORE_RESULTS: "true"
+      LOG_LEVEL: "INFO"
+      TZ: "${TZ:-UTC}"
+      # Optional fallback if the CLI hasn't reported an expiry yet: setup-token date + 1 year
+      # TOKEN_EXPIRES_AT: "2027-12-07"
+    volumes:
+      - ./config:/config:ro              # profiles.yaml + clients.yaml
+      - runner-data:/data                # SQLite job log
+      - claude-home:/home/runner         # CLI state (~/.claude, ~/.claude.json)
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 2g
+    cpus: 2.0
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "5" }
+
+secrets:
+  claude_oauth_token:
+    file: ./secrets/claude_oauth_token
+
+volumes:
+  runner-data:
+  claude-home:
+
+networks:
+  services:
+    external: true

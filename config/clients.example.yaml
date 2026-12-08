@@ -1,0 +1,7 @@
+# One entry per calling app. Generate entries with:  python scripts/add_client.py <name>
+# Only the SHA-256 hash of each key is stored here; the app keeps the raw key.
+# Changes are picked up automatically (no restart needed).
+#
+# youtube-app:
+#   key_sha256: "3f1c...e9"
+#   profiles: [summarize, classify]   # or ["*"] for all profiles
