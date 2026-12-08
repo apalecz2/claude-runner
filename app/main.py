@@ -129,10 +129,10 @@ async def run(req: RunRequest, request: Request, client: Client = Depends(requir
         raise HTTPException(404, f"unknown profile {req.profile!r}; see GET /v1/profiles")
     if not client.may_use(profile.name):
         raise HTTPException(403, f"client {client.name!r} may not use profile {profile.name!r}")
-    if req.model and req.model != profile.model and not (
-        profile.allow_model_override and (not profile.allowed_models or req.model in profile.allowed_models)
-    ):
-        raise HTTPException(400, f"profile {profile.name!r} does not allow model {req.model!r}")
+    if req.model and not profile.allows_model(req.model):
+        allowed = profile.allowed_models if profile.allow_model_override and profile.allowed_models else [profile.model]
+        raise HTTPException(400, f"profile {profile.name!r} does not allow model {req.model!r}; "
+                                 f"allowed: {', '.join(allowed)} (aliases also match full IDs, e.g. claude-haiku-...)")
     input_bytes = len(req.input.encode())
     if input_bytes > settings.max_input_bytes:
         raise HTTPException(413, f"input exceeds {settings.max_input_bytes} bytes")

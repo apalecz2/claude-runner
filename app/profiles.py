@@ -20,6 +20,29 @@ class Profile:
     workdir: str | None = None  # None -> fresh empty temp dir per job
     description: str = ""
 
+    def allows_model(self, requested: str) -> bool:
+        """True if `requested` may be used with this profile.
+
+        An alias in the profile ("haiku", "sonnet", "opus") also matches full model IDs of
+        that family, e.g. "claude-haiku-5-5" or "claude-sonnet-5-5-20261001".
+        """
+        if requested == self.model:
+            return True
+        if not self.allow_model_override:
+            return _matches(requested, [self.model])
+        return not self.allowed_models or _matches(requested, self.allowed_models)
+
+
+def _matches(requested: str, allowed: list[str]) -> bool:
+    req = requested.strip().lower()
+    for entry in allowed:
+        entry = entry.strip().lower()
+        if req == entry:
+            return True
+        if not entry.startswith("claude-") and req.startswith(f"claude-{entry}-"):
+            return True
+    return False
+
 
 def load_profiles(path: Path) -> dict[str, Profile]:
     raw = yaml.safe_load(path.read_text()) or {}

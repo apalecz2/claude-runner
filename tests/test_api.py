@@ -158,3 +158,19 @@ def test_rejected_requests_are_logged(client, caplog):
     statuses = [f["status"] for m, f in recs if m == "request"]
     assert statuses == [401, 422, 403]
     assert "crk_wrongkey" not in caplog.text
+
+
+def test_full_model_ids_match_aliases(client):
+    # summarize allows [haiku, sonnet, opus]: full IDs of those families are accepted and passed through
+    r = run(client, model="claude-haiku-5-5")
+    assert r.status_code == 200, r.text
+    a = client.calls()[-1]["args"]
+    assert a[a.index("--model") + 1] == "claude-haiku-5-5"
+    assert run(client, model="claude-sonnet-5-5-20261001").status_code == 200
+    assert run(client, model="claude-fable-5-2").status_code == 400  # family not in allowed list
+    assert run(client, model="claude-haikufoo").status_code == 400
+    # classify has no override, but its own model's full ID is still fine; another family is not
+    body = {"profile": "classify", "prompt": "x"}
+    assert client.post("/v1/run", json={**body, "model": "claude-haiku-5-5"}, headers=A).status_code == 200
+    r = client.post("/v1/run", json={**body, "model": "claude-opus-5-5"}, headers=A)
+    assert r.status_code == 400 and "allowed: haiku" in r.json()["detail"]
