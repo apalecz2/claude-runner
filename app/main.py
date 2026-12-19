@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import math
 import os
 import time
 import uuid
@@ -13,7 +14,7 @@ from pathlib import Path
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.exception_handlers import http_exception_handler, request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .auth import Client, authenticate, load_clients
@@ -23,7 +24,7 @@ from .health import HealthTracker
 from .logging_setup import setup_logging
 from .models import JobRecord, RunRequest, RunResponse, Usage
 from .profiles import Profile, load_profiles
-from .runner import run_claude
+from .runner import RunOutcome, run_claude
 
 log = logging.getLogger("claude_runner")
 
@@ -71,20 +72,40 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="claude-runner", version="0.1.0", lifespan=lifespan)
 
 
-@app.middleware("http")
-async def access_log(request: Request, call_next):
-    """One line per request (uvicorn's access log is off). Successful health checks are skipped as noise."""
-    start = time.monotonic()
-    response = await call_next(request)
-    if not (request.url.path == "/healthz" and response.status_code == 200):
-        level = logging.INFO if response.status_code < 400 else logging.WARNING
-        log.log(level, "request", extra={"fields": {
-            "method": request.method, "path": request.url.path, "status": response.status_code,
+class AccessLog:
+    """One line per request (uvicorn's access log is off). Successful health checks are skipped as noise.
+
+    Plain ASGI rather than @app.middleware("http"), which hides client disconnects from the endpoint.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        start = time.monotonic()
+        status = None
+
+        async def send_and_note(message):
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            await send(message)
+
+        await self.app(scope, receive, send_and_note)
+        request = Request(scope)
+        if status is None or (request.url.path == "/healthz" and status == 200):
+            return
+        log.log(logging.INFO if status < 400 else logging.WARNING, "request", extra={"fields": {
+            "method": request.method, "path": request.url.path, "status": status,
             "duration_ms": round((time.monotonic() - start) * 1000),
             "remote": request.client.host if request.client else None,
             "client": getattr(request.state, "client_name", None),
             "user_agent": request.headers.get("user-agent")}})
-    return response
+
+
+app.add_middleware(AccessLog)
 
 
 @app.exception_handler(StarletteHTTPException)
@@ -119,6 +140,18 @@ def require_client(request: Request, x_runner_key: str | None = Header(default=N
     return client
 
 
+async def _unless_disconnected(task: asyncio.Task[RunOutcome], request: Request) -> RunOutcome | None:
+    """The task's outcome, or None (task stopped) if the caller hangs up: nobody could read the result."""
+    while True:
+        done, _ = await asyncio.wait({task}, timeout=1)
+        if done:
+            return task.result()
+        if await request.is_disconnected():
+            task.cancel()
+            await asyncio.wait({task})
+            return None
+
+
 @app.post("/v1/run", response_model=RunResponse, responses={
     429: {"description": "Subscription rate/usage limit hit"}, 502: {"description": "claude run failed"},
     503: {"description": "All workers busy"}, 504: {"description": "Run timed out"}})
@@ -139,6 +172,12 @@ async def run(req: RunRequest, request: Request, client: Client = Depends(requir
     if len(req.prompt.encode()) > settings.max_prompt_bytes:
         raise HTTPException(413, f"prompt exceeds {settings.max_prompt_bytes} bytes")
 
+    if req.files and (not profile.tools or profile.workdir):
+        raise HTTPException(400, f"profile {profile.name!r} does not accept files")
+    files_bytes = sum(map(len, req.files.values()))
+    if files_bytes > settings.max_files_bytes:
+        raise HTTPException(413, f"files exceed {settings.max_files_bytes} bytes")
+
     model = req.model or profile.model
     store: JobStore = request.app.state.store
     job_id = uuid.uuid4().hex
@@ -148,7 +187,7 @@ async def run(req: RunRequest, request: Request, client: Client = Depends(requir
         input_bytes=input_bytes, metadata=req.metadata,
     )
     fields = {"job_id": job_id, "client": client.name, "profile": profile.name, "model": model,
-              "input_bytes": input_bytes}
+              "input_bytes": input_bytes, "files": len(req.files), "files_bytes": files_bytes}
     log.info("job queued", extra={"fields": fields})
 
     slots: asyncio.Semaphore = request.app.state.slots
@@ -161,10 +200,18 @@ async def run(req: RunRequest, request: Request, client: Client = Depends(requir
                             content={"job_id": job_id, "status": "failed", "error": "all workers busy"})
     try:
         await store.update(job_id, status="running", started_at=now_iso())
-        outcome = await run_claude(
+        task = asyncio.create_task(run_claude(
             claude_bin=settings.claude_bin, profile=profile, prompt=req.prompt, input_text=req.input,
-            model=model, json_schema=req.json_schema, work_root=settings.work_root,
-        )
+            model=model, json_schema=req.json_schema, work_root=settings.work_root, files=req.files,
+        ))
+        try:
+            outcome = await _unless_disconnected(task, request)
+        finally:
+            task.cancel()  # no effect once it has finished
+        if outcome is None:
+            await store.update(job_id, status="failed", error="cancelled by caller", finished_at=now_iso())
+            log.info("job cancelled by caller", extra={"fields": fields})
+            return Response(status_code=499)  # nobody is listening any more
     except asyncio.CancelledError:
         await store.update(job_id, status="failed", error="cancelled", finished_at=now_iso())
         raise
@@ -175,10 +222,11 @@ async def run(req: RunRequest, request: Request, client: Client = Depends(requir
         succeeded=outcome.status == "succeeded", auth_failure=outcome.auth_failure,
         error=outcome.error, credential_expires_at=outcome.credential_expires_at,
     )
+    keep = settings.store_results and profile.store_results
     await store.update(
         job_id, status=outcome.status, model=outcome.model or model,
-        result=outcome.result if settings.store_results else None,
-        structured=outcome.structured if settings.store_results else None,
+        result=outcome.result if keep else None,
+        structured=outcome.structured if keep else None,
         error=outcome.error, cost_usd=outcome.cost_usd, duration_ms=outcome.duration_ms,
         num_turns=outcome.num_turns, session_id=outcome.session_id, finished_at=now_iso(),
         **outcome.usage,
@@ -191,10 +239,14 @@ async def run(req: RunRequest, request: Request, client: Client = Depends(requir
         job_id=job_id, status=outcome.status, result=outcome.result, structured=outcome.structured,
         usage=Usage(**outcome.usage), cost_usd=outcome.cost_usd, duration_ms=outcome.duration_ms,
         num_turns=outcome.num_turns, session_id=outcome.session_id, model=outcome.model,
+        rate_limits=outcome.rate_limits,
     )
     if outcome.status == "succeeded":
         return body
-    headers = {"Retry-After": "300"} if outcome.status == "rate_limited" else None
+    headers = None
+    if outcome.status == "rate_limited":
+        wait = max(1, math.ceil(outcome.resets_at - time.time())) if outcome.resets_at else 300
+        headers = {"Retry-After": str(wait)}
     return JSONResponse(status_code=HTTP_STATUS[outcome.status], headers=headers,
                         content={**body.model_dump(), "error": outcome.error})
 

@@ -26,6 +26,7 @@ class Settings:
     store_results: bool = field(default_factory=lambda: _env_bool("STORE_RESULTS", True))
     max_input_bytes: int = field(default_factory=lambda: _env_int("MAX_INPUT_BYTES", 10 * 1024 * 1024))
     max_prompt_bytes: int = field(default_factory=lambda: _env_int("MAX_PROMPT_BYTES", 100 * 1024))
+    max_files_bytes: int = field(default_factory=lambda: _env_int("MAX_FILES_BYTES", 50 * 1024 * 1024))
     # How often /healthz may re-run `claude auth status` (seconds).
     auth_check_interval_s: int = field(default_factory=lambda: _env_int("AUTH_CHECK_INTERVAL_S", 300))
     # Days-remaining threshold below which /healthz reports "warn".

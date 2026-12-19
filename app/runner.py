@@ -22,7 +22,7 @@ _ENV_ALLOWLIST = (
 )
 
 _RATE_LIMIT_RE = re.compile(
-    r"usage limit|rate[ _-]?limit|limit reached|too many requests|overloaded|\b429\b", re.I
+    r"usage limit|out of (?:extra )?usage|rate[ _-]?limit|limit reached|too many requests|overloaded|\b429\b", re.I
 )
 _AUTH_RE = re.compile(
     r"invalid api key|oauth|not logged in|please run /login|authenticat|unauthori[sz]ed|\b401\b|token (has )?expired",
@@ -44,6 +44,17 @@ class RunOutcome:
     model: str | None = None
     credential_expires_at: str | None = None
     auth_failure: bool = False
+    rate_limits: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def resets_at(self) -> int | None:
+        """When the limit that refused this run resets (Unix seconds), if the CLI said."""
+        return next((r["resetsAt"] for r in reversed(self.rate_limits)
+                     if r.get("status") == "rejected" and r.get("resetsAt")), None)
+
+
+# Tools that take a path: allowed inside the job's working directory only.
+_FILE_TOOLS = {"Read", "Glob", "Grep", "Edit", "Write", "NotebookEdit"}
 
 
 def build_args(claude_bin: str, profile: Profile, prompt: str, model: str,
@@ -51,7 +62,7 @@ def build_args(claude_bin: str, profile: Profile, prompt: str, model: str,
     tools = ",".join(profile.tools)
     args = [
         claude_bin, "-p", prompt,
-        "--output-format", "json",
+        "--output-format", "stream-json", "--verbose",  # unlike "json", also reports plan limits
         "--model", model,
         "--tools", tools,                 # "" = no built-in tools at all
         "--permission-mode", "dontAsk",   # anything not explicitly allowed is denied, never prompted
@@ -60,7 +71,10 @@ def build_args(claude_bin: str, profile: Profile, prompt: str, model: str,
         "--no-session-persistence",       # phase 1: no resume, nothing kept on disk
     ]
     if profile.tools:
-        args += ["--allowedTools", tools]
+        allowed = ",".join(f"{t}(./**)" if t in _FILE_TOOLS else t for t in profile.tools)
+        # --restricted confines file tools to the working directory, so a prompt injection
+        # can't read the token secret or /proc.
+        args += ["--allowedTools", allowed, "--restricted"]
     if profile.system_prompt_append:
         args += ["--append-system-prompt", profile.system_prompt_append]
     if profile.max_turns:
@@ -90,14 +104,22 @@ def _primary_model(model_usage: dict[str, Any] | None, fallback: str) -> str:
 def interpret(returncode: int, stdout: bytes, stderr: bytes, requested_model: str) -> RunOutcome:
     text = stdout.decode(errors="replace").strip()
     err_text = stderr.decode(errors="replace").strip()
-    try:
-        data = json.loads(text) if text else None
-    except json.JSONDecodeError:
-        data = None
+    data, limits = None, []
+    for line in text.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") == "result":
+            data = event
+        elif event.get("type") == "rate_limit_event" and isinstance(event.get("rate_limit_info"), dict):
+            limits.append(event["rate_limit_info"])
 
-    if not isinstance(data, dict):
-        msg = (text or err_text or f"claude exited with code {returncode}")[:4000]
-        return _failure(msg, requested_model)
+    if data is None:
+        msg = (err_text or text[-4000:] or f"claude exited with code {returncode}")[:4000]
+        return _failure(msg, requested_model, limits=limits)
 
     out = RunOutcome(
         status="succeeded",
@@ -110,26 +132,37 @@ def interpret(returncode: int, stdout: bytes, stderr: bytes, requested_model: st
         session_id=data.get("session_id"),
         model=_primary_model(data.get("modelUsage"), requested_model),
         credential_expires_at=data.get("credential_expires_at"),
+        rate_limits=limits,
     )
     if returncode != 0 or data.get("is_error") or data.get("subtype") not in (None, "success"):
         detail = str(data.get("result") or err_text or data.get("subtype") or f"exit code {returncode}")[:4000]
-        failed = _failure(detail, requested_model, api_status=data.get("api_error_status"))
+        failed = _failure(detail, requested_model, api_status=data.get("api_error_status"), limits=limits)
         failed.usage, failed.cost_usd, failed.duration_ms = out.usage, out.cost_usd, out.duration_ms
         failed.num_turns, failed.session_id, failed.model = out.num_turns, out.session_id, out.model
         return failed
     return out
 
 
-def _failure(message: str, model: str, api_status: Any = None) -> RunOutcome:
+def _failure(message: str, model: str, api_status: Any = None,
+             limits: list[dict[str, Any]] | None = None) -> RunOutcome:
+    limits = limits or []
     status = "failed"
-    if api_status == 429 or _RATE_LIMIT_RE.search(message):
+    if api_status == 429 or any(r.get("status") == "rejected" for r in limits) or _RATE_LIMIT_RE.search(message):
         status = "rate_limited"
     auth = api_status in (401, 403) or bool(_AUTH_RE.search(message))
-    return RunOutcome(status=status, error=message, model=model, auth_failure=auth)
+    return RunOutcome(status=status, error=message, model=model, auth_failure=auth, rate_limits=limits)
+
+
+def write_files(root: Path, files: dict[str, bytes]) -> None:
+    for rel, content in files.items():  # paths are validated in RunRequest
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
 
 
 async def run_claude(*, claude_bin: str, profile: Profile, prompt: str, input_text: str,
-                     model: str, json_schema: dict[str, Any] | None, work_root: Path) -> RunOutcome:
+                     model: str, json_schema: dict[str, Any] | None, work_root: Path,
+                     files: dict[str, bytes] | None = None) -> RunOutcome:
     args = build_args(claude_bin, profile, prompt, model, json_schema)
 
     tmpdir = None
@@ -141,6 +174,11 @@ async def run_claude(*, claude_bin: str, profile: Profile, prompt: str, input_te
         cwd = tmpdir
 
     try:
+        if files and tmpdir:
+            try:
+                await asyncio.to_thread(write_files, Path(tmpdir), files)
+            except OSError as exc:  # e.g. "a" and "a/b" both sent, or the disk is full
+                return RunOutcome(status="failed", error=f"could not write files: {exc}", model=model)
         proc = await asyncio.create_subprocess_exec(
             *args,
             stdin=asyncio.subprocess.PIPE,

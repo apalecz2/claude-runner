@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import Base64Bytes, BaseModel, Field, field_validator
 
 
 class RunRequest(BaseModel):
@@ -15,6 +15,19 @@ class RunRequest(BaseModel):
         default=None, description="Optional JSON Schema; the structured result is returned in `structured`"
     )
     metadata: dict[str, Any] = Field(default_factory=dict, description="Free-form tags stored with the job")
+    files: dict[str, Base64Bytes] = Field(
+        default_factory=dict,
+        description="Relative path -> base64 content, placed in the job's temp directory for the profile's file tools",
+    )
+
+    @field_validator("files")
+    @classmethod
+    def _safe_paths(cls, files: dict[str, bytes]) -> dict[str, bytes]:
+        for path in files:
+            # Dot names are refused too, so a caller can't plant .claude/ or .mcp.json settings.
+            if "\\" in path or "\0" in path or any(not p or p.startswith(".") for p in path.split("/")):
+                raise ValueError(f"unsafe file path {path!r}")
+        return files
 
 
 class Usage(BaseModel):
@@ -38,6 +51,9 @@ class RunResponse(BaseModel):
     num_turns: int | None = None
     session_id: str | None = None
     model: str | None = None
+    rate_limits: list[dict[str, Any]] = Field(
+        default_factory=list, description="Plan limit reports from the CLI (rate_limit_info), in order"
+    )
 
 
 class JobRecord(RunResponse):

@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # Pinned on purpose: rebuild with a new version deliberately, never auto-update.
-ARG CLAUDE_CODE_VERSION=2.1.337
+ARG CLAUDE_CODE_VERSION=2.1.346
 ARG NODE_IMAGE=node:22-bookworm-slim
 
 # --- Stage 1: install the Claude Code CLI into /opt/claude ---

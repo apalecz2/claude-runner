@@ -1,16 +1,18 @@
 # claude-runner: shared Claude service for other containers on the "services" network.
-# One-time setup:  docker network create services
+# One-time setup:  docker network create services && docker network create claude-kb
 services:
   claude-runner:
     build:
       context: .
       args:
-        CLAUDE_CODE_VERSION: "2.1.337"
+        CLAUDE_CODE_VERSION: "2.1.346"
     image: claude-runner:local
     restart: unless-stopped
     # No "ports:". Only containers on the "services" network can reach http://claude-runner:8000
     networks:
       services:
+        aliases: [claude-runner]
+      claude-kb:                         # kb gets its own network, so it can't reach the other apps
         aliases: [claude-runner]
     secrets:
       - claude_oauth_token
@@ -47,4 +49,6 @@ volumes:
 
 networks:
   services:
+    external: true
+  claude-kb:
     external: true

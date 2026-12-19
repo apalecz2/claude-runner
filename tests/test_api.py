@@ -1,3 +1,4 @@
+import base64
 import os
 import sqlite3
 
@@ -47,7 +48,8 @@ def test_tool_profile_passes_allowed_tools_and_max_turns(client):
     assert r.status_code == 200
     a = client.calls()[-1]["args"]
     assert a[a.index("--tools") + 1] == "Read,Grep"
-    assert a[a.index("--allowedTools") + 1] == "Read,Grep"
+    assert a[a.index("--allowedTools") + 1] == "Read(./**),Grep(./**)"
+    assert "--restricted" in a  # file tools can't leave the job's directory
     assert a[a.index("--max-turns") + 1] == "5"
 
 
@@ -82,7 +84,8 @@ def test_structured_output(client):
 
 def test_rate_limit_maps_to_429(client):
     r = run(client, prompt="RATELIMIT")
-    assert r.status_code == 429 and r.headers["Retry-After"]
+    assert r.status_code == 429 and 3500 < int(r.headers["Retry-After"]) <= 3600  # the real reset time
+    assert r.json()["rate_limits"][0]["status"] == "rejected"
     assert r.json()["status"] == "rate_limited"
     assert client.get(f"/v1/jobs/{r.json()['job_id']}", headers=A).json()["status"] == "rate_limited"
 
@@ -174,3 +177,98 @@ def test_full_model_ids_match_aliases(client):
     assert client.post("/v1/run", json={**body, "model": "claude-haiku-5-5"}, headers=A).status_code == 200
     r = client.post("/v1/run", json={**body, "model": "claude-opus-5-5"}, headers=A)
     assert r.status_code == 400 and "allowed: haiku" in r.json()["detail"]
+
+
+def send_files(client, files, profile="tooly", **body):
+    encoded = {k: base64.b64encode(v).decode() for k, v in files.items()}
+    return client.post("/v1/run", headers=A, json={"profile": profile, "prompt": "x", "files": encoded, **body})
+
+
+def test_files_are_placed_in_the_job_dir_and_removed(client):
+    r = send_files(client, {"notes/dns.md": b"# DNS", "a.txt": b"hi"})
+    assert r.status_code == 200, r.text
+    call = client.calls()[-1]
+    assert call["files"] == {"notes/dns.md": "# DNS", "a.txt": "hi"}
+    assert not os.path.exists(call["cwd"])
+    assert r.json()["rate_limits"][0]["status"] == "allowed"
+
+
+def test_unsafe_file_paths_are_rejected(client):
+    for path in ["/etc/x", "../x", "a/../x", "a//b", "", ".claude/settings.json", "a/.mcp.json", "a\\b", "a\0b", "./a"]:
+        assert send_files(client, {path: b"x"}).status_code == 422, path
+    assert client.calls() == []
+
+
+def test_files_need_a_tool_profile_without_a_fixed_workdir(client, monkeypatch, tmp_path):
+    import dataclasses
+    assert send_files(client, {"a": b"x"}, profile="summarize").status_code == 400
+    profiles = client.app.state.profiles
+    monkeypatch.setitem(profiles, "tooly", dataclasses.replace(profiles["tooly"], workdir=str(tmp_path)))
+    assert send_files(client, {"a": b"x"}).status_code == 400
+    assert not (tmp_path / "a").exists()
+
+
+def test_files_size_limit_and_name_clash(client, monkeypatch):
+    import dataclasses
+    import app.main
+    r = send_files(client, {"a": b"x", "a/b": b"y"})
+    assert r.status_code == 502 and "could not write files" in r.json()["error"]
+    monkeypatch.setattr(app.main, "settings", dataclasses.replace(app.main.settings, max_files_bytes=3))
+    assert send_files(client, {"a": b"xx", "b": b"yy"}).status_code == 413
+
+
+def test_kb_profiles_do_not_store_results(client):
+    r = send_files(client, {"a": b"x"}, profile="kb-read", input="task")
+    assert r.status_code == 200 and r.json()["result"] == "echo:task"
+    job = client.get(f"/v1/jobs/{r.json()['job_id']}", headers=A).json()
+    assert job["result"] is None and job["usage"]["input_tokens"] == 10
+
+
+def test_hanging_up_stops_the_run(env):
+    """Over a real socket: the test client can't disconnect part-way."""
+    import http.client
+    import json
+    import socket
+    import subprocess
+    import sys
+    import time
+    from conftest import ROOT
+
+    def wait_for(check, seconds=10):
+        end = time.time() + seconds
+        while time.time() < end:
+            try:
+                if value := check():
+                    return value
+            except (OSError, ValueError, TypeError, sqlite3.Error):
+                pass
+            time.sleep(0.1)
+        raise AssertionError("timed out")
+
+    def alive(pid):
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    server = subprocess.Popen([sys.executable, "-m", "uvicorn", "app.main:app", "--port", str(port)], cwd=ROOT,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        wait_for(lambda: socket.create_connection(("127.0.0.1", port), 1).close() is None)
+        conn = http.client.HTTPConnection("127.0.0.1", port)
+        conn.request("POST", "/v1/run", json.dumps({"profile": "summarize", "prompt": "SLEEP"}),
+                     {**A, "Content-Type": "application/json"})
+        call = wait_for(lambda: json.loads(env["args_log"].read_text()))
+        assert alive(call["pid"])
+        conn.close()
+        wait_for(lambda: not alive(call["pid"]))
+        db = env["tmp"] / "data" / "runner.db"
+        wait_for(lambda: sqlite3.connect(db).execute("SELECT error FROM jobs").fetchone()[0] == "cancelled by caller")
+        wait_for(lambda: not os.path.exists(call["cwd"]))
+    finally:
+        server.kill()
+        server.wait(10)

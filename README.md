@@ -15,6 +15,7 @@ Planned later: async jobs and webhooks, `/v1/usage`, `/metrics`, pausing when a 
 ```sh
 # 1. Shared network that all your app stacks join (once per server)
 docker network create services
+docker network create claude-kb   # for kb alone, so it can't reach the other apps
 
 # 2. Long-lived subscription token (about 1 year). Run this on any machine with a browser.
 claude setup-token
@@ -79,7 +80,7 @@ curl -X POST http://claude-runner:8000/v1/run -H "X-Runner-Key: $KEY" -H 'Conten
 
 | Method | Path | Notes |
 |---|---|---|
-| POST | `/v1/run` | `{profile, prompt, input?, model?, json_schema?, metadata?}` → `{job_id, status, result, structured, usage, cost_usd, duration_ms, num_turns, session_id, model}` |
+| POST | `/v1/run` | `{profile, prompt, input?, files?, model?, json_schema?, metadata?}` → `{job_id, status, result, structured, usage, cost_usd, duration_ms, num_turns, session_id, model, rate_limits}` |
 | GET | `/v1/jobs/{id}` | A stored job. Callers only see their own jobs |
 | GET | `/v1/profiles` | The profiles this caller is allowed to use |
 | GET | `/healthz` | No key needed. 200 for `ok`/`warn`, 503 for `error` (not logged in, auth failures, expired token, DB down) |
@@ -92,6 +93,18 @@ Status codes: `200` success · `400/404/413` bad request · `401/403` key or pro
 ## Profiles ([config/profiles.yaml](config/profiles.yaml))
 
 Callers choose a profile by name and can never pass CLI flags. Every run uses `--tools <profile tools>` (`""` means no tools), `--permission-mode dontAsk`, `--strict-mcp-config`, `--setting-sources user`, `--no-session-persistence`, and a fresh empty temp directory. The child process gets an allowlisted environment that never includes `ANTHROPIC_API_KEY`. The container itself runs as non-root, with a read-only root filesystem and every Linux capability dropped.
+
+### Sending files
+
+A profile with file tools (`Read`, `Glob`, `Grep`) can work on files sent with the request:
+`"files": {"notes/dns.md": "<base64>"}`. They are written to the job's temp directory, which is deleted
+afterwards. `--restricted` confines the tools to that directory, so a run can't read the token, the config or
+another job. Paths must be relative, without `..` or names starting with a dot. The total is limited by
+`MAX_FILES_BYTES` (50 MB). Profiles without tools, or with a fixed `workdir`, refuse files.
+
+`store_results: false` on a profile keeps its results out of the job log.
+
+If the caller closes the connection, the run is stopped and the job is marked `cancelled by caller`.
 
 ## Token expiry
 

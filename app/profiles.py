@@ -18,6 +18,7 @@ class Profile:
     timeout_s: int = 300
     max_turns: int | None = None  # only passed if set; leave unset for no-tool profiles
     workdir: str | None = None  # None -> fresh empty temp dir per job
+    store_results: bool = True  # False -> results never reach the job log, whatever STORE_RESULTS says
     description: str = ""
 
     def allows_model(self, requested: str) -> bool:
